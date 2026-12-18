@@ -53,7 +53,9 @@
   async function openCamera() {
     if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
     var video = { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
+    var wantAudio = /[?&]v=2/.test(location.search); // older desktop versions expect picture only
     try {
+      if (!wantAudio) throw new Error('video only');
       // raw sound: no echo cancellation / noise suppression / auto gain
       stream = await navigator.mediaDevices.getUserMedia({ video: video, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } } });
     } catch (e) {
