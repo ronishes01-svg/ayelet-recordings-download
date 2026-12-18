@@ -52,10 +52,13 @@
 
   async function openCamera() {
     if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
-    });
+    var video = { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
+    try {
+      // raw sound: no echo cancellation / noise suppression / auto gain
+      stream = await navigator.mediaDevices.getUserMedia({ video: video, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } } });
+    } catch (e) {
+      stream = await navigator.mediaDevices.getUserMedia({ video: video, audio: false }); // microphone refused: picture only
+    }
     var track = stream.getVideoTracks()[0];
     try { track.contentHint = 'detail'; } catch (e) {}
     $('v').srcObject = stream;
@@ -101,13 +104,19 @@
     }, 2000);
   }
 
+  // high quality sound: ask Opus for 256 kbps stereo instead of its speech default
+  function hiFi(sdp) {
+    return sdp.replace(/a=fmtp:(\d+) ([^\r\n]*useinbandfec=1[^\r\n]*)/g, function (m, pt, rest) {
+      return /maxaveragebitrate/.test(rest) ? m : 'a=fmtp:' + pt + ' ' + rest + ';stereo=1;sprop-stereo=1;maxaveragebitrate=256000';
+    });
+  }
   function dial() {
     clearTimeout(retryTimer);
     if (!peer || peer.destroyed || !stream) return;
     if (peer.disconnected) { try { peer.reconnect(); } catch (e) {} retryTimer = setTimeout(dial, 2500); return; }
     say('מתחבר למחשב...');
     try { if (call) call.close(); } catch (e) {}
-    call = peer.call(target, stream, { metadata: { app: 'ayrec', v: 1 } });
+    call = peer.call(target, stream, { metadata: { app: 'ayrec', v: 2 }, sdpTransform: hiFi });
     if (!call) { retryTimer = setTimeout(dial, 2500); return; }
     var pc = call.peerConnection;
     var up = function () {
@@ -156,6 +165,8 @@
       await openCamera();
       var pc = call && call.peerConnection;
       var sender = pc && pc.getSenders().find(function (s) { return s.track && s.track.kind === 'video'; });
+      var asend = pc && pc.getSenders().find(function (s) { return s.track && s.track.kind === 'audio'; });
+      if (asend && stream.getAudioTracks()[0]) await asend.replaceTrack(stream.getAudioTracks()[0]);
       if (sender) { await sender.replaceTrack(stream.getVideoTracks()[0]); tune(); } else dial();
     } catch (e) { say('לא ניתן להחליף מצלמה', 'bad'); }
   };
