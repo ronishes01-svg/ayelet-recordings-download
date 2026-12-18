@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="robots" content="noindex">
+<title>Ayelet Recordings - מצלמה</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #top { position: fixed; top: 0; right: 0; left: 0; padding: calc(10px + env(safe-area-inset-top)) 14px 10px; display: flex; align-items: center; gap: 10px; background: linear-gradient(#000c, #0000); z-index: 2; }
+  #dot { width: 14px; height: 14px; border-radius: 50%; background: #f5a524; flex: none; }
+  #dot.ok { background: #22c55e; } #dot.bad { background: #ef4444; }
+  #status { font-size: 17px; font-weight: 600; }
+  #info { margin-inline-start: auto; font-size: 13px; opacity: .8; direction: ltr; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 24px; text-align: center; background: #0b1220; z-index: 3; }
+  #start h1 { font-size: 26px; margin: 0; }
+  #start p { font-size: 17px; line-height: 1.5; margin: 0; max-width: 420px; opacity: .9; }
+  button { font: inherit; border: 0; border-radius: 14px; color: #fff; }
+  #go { background: #2563eb; font-size: 22px; font-weight: 700; padding: 18px 34px; }
+  #bar { position: fixed; bottom: 0; right: 0; left: 0; padding: 12px 14px calc(12px + env(safe-area-inset-bottom)); display: flex; justify-content: center; gap: 12px; background: linear-gradient(#0000, #000c); z-index: 2; }
+  #bar button { background: #ffffff26; padding: 12px 18px; font-size: 16px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div id="top" class="hidden"><span id="dot"></span><span id="status">מתחבר...</span><span id="info"></span></div>
+<div id="bar" class="hidden"><button id="flip">החלפת מצלמה</button></div>
+<div id="start">
+  <h1>Ayelet Recordings</h1>
+  <p id="lead">הטלפון הזה ישמש כמצלמה של ההקלטה. החזיקו אותו לרוחב והשאירו את הדף הזה פתוח.</p>
+  <button id="go">הפעלת המצלמה</button>
+  <p id="err" style="color:#fca5a5"></p>
+</div>
+<script src="peerjs.min.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var target = (location.hash || '').replace(/^#/, '').trim();
+  var stream = null, peer = null, call = null, facing = 'environment', retryTimer = null, statsTimer = null, lastBytes = 0;
+  var MAX_BITRATE = 16000000; // 16 Mbps: far above what a video call uses, fine on a home network
+
+  function say(text, cls) { $('status').textContent = text; $('dot').className = cls || ''; }
+
+  if (!/^ayrec-[a-z0-9]{8,}$/.test(target)) {
+    $('lead').textContent = 'הקישור אינו מלא. סרקו שוב את הקוד (QR) שמופיע בתוכנה במחשב.';
+    $('go').classList.add('hidden');
+    return;
+  }
+
+  async function openCamera() {
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+    });
+    var track = stream.getVideoTracks()[0];
+    try { track.contentHint = 'detail'; } catch (e) {}
+    $('v').srcObject = stream;
+    var s = track.getSettings();
+    $('info').textContent = (s.width || '?') + '×' + (s.height || '?');
+    return stream;
+  }
+
+  // ask the browser for the best picture it can send, and never to shrink the frame to save bandwidth
+  function tune() {
+    try {
+      var pc = call && call.peerConnection;
+      if (!pc) return;
+      pc.getSenders().forEach(function (sender) {
+        if (!sender.track || sender.track.kind !== 'video') return;
+        var p = sender.getParameters();
+        if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+        p.encodings[0].maxBitrate = MAX_BITRATE;
+        p.encodings[0].maxFramerate = 30;
+        p.encodings[0].scaleResolutionDownBy = 1;
+        p.degradationPreference = 'maintain-resolution';
+        sender.setParameters(p).catch(function () {});
+      });
+    } catch (e) {}
+  }
+
+  function watchStats() {
+    clearInterval(statsTimer);
+    lastBytes = 0;
+    statsTimer = setInterval(function () {
+      var pc = call && call.peerConnection;
+      if (!pc) return;
+      pc.getStats().then(function (rep) {
+        rep.forEach(function (r) {
+          if (r.type === 'outbound-rtp' && r.kind === 'video') {
+            var mbps = lastBytes ? ((r.bytesSent - lastBytes) * 8) / 2e6 : 0;
+            lastBytes = r.bytesSent;
+            var s = stream.getVideoTracks()[0].getSettings();
+            $('info').textContent = (r.frameWidth || s.width) + '×' + (r.frameHeight || s.height) + '  ' + mbps.toFixed(1) + ' Mbps';
+          }
+        });
+      }).catch(function () {});
+    }, 2000);
+  }
+
+  function dial() {
+    clearTimeout(retryTimer);
+    if (!peer || peer.destroyed || !stream) return;
+    if (peer.disconnected) { try { peer.reconnect(); } catch (e) {} retryTimer = setTimeout(dial, 2500); return; }
+    say('מתחבר למחשב...');
+    try { if (call) call.close(); } catch (e) {}
+    call = peer.call(target, stream, { metadata: { app: 'ayrec', v: 1 } });
+    if (!call) { retryTimer = setTimeout(dial, 2500); return; }
+    var pc = call.peerConnection;
+    var up = function () {
+      var st = pc.connectionState || pc.iceConnectionState;
+      if (st === 'connected' || st === 'completed') { say('מחובר למחשב - משדר', 'ok'); tune(); watchStats(); }
+      else if (st === 'failed' || st === 'disconnected' || st === 'closed') { say('החיבור נקטע - מתחבר מחדש...', 'bad'); clearTimeout(retryTimer); retryTimer = setTimeout(dial, 2000); }
+    };
+    pc.addEventListener('connectionstatechange', up);
+    pc.addEventListener('iceconnectionstatechange', up);
+    call.on('close', function () { say('החיבור נקטע - מתחבר מחדש...', 'bad'); clearTimeout(retryTimer); retryTimer = setTimeout(dial, 2000); });
+    call.on('error', function () { clearTimeout(retryTimer); retryTimer = setTimeout(dial, 2500); });
+    setTimeout(tune, 500);
+  }
+
+  function startPeer() {
+    peer = new Peer({ debug: 1 });
+    peer.on('open', dial);
+    peer.on('disconnected', function () { say('מתחבר מחדש...', 'bad'); try { peer.reconnect(); } catch (e) {} });
+    peer.on('error', function (e) {
+      if (e && e.type === 'peer-unavailable') say('המחשב לא מוכן. ודאו שהתוכנה במחשב פתוחה על קוד ה-QR.', 'bad');
+      else say('תקלה בחיבור - מנסה שוב...', 'bad');
+      clearTimeout(retryTimer); retryTimer = setTimeout(dial, 3000);
+    });
+  }
+
+  var wake = null;
+  async function keepAwake() { try { if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen'); } catch (e) {} }
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') { keepAwake(); if (call && call.peerConnection && call.peerConnection.connectionState !== 'connected') dial(); } });
+
+  $('go').onclick = async function () {
+    $('err').textContent = '';
+    try {
+      await openCamera();
+    } catch (e) {
+      $('err').textContent = 'אין גישה למצלמה. אשרו לדפדפן להשתמש במצלמה ונסו שוב. (' + (e.name || e) + ')';
+      return;
+    }
+    $('start').classList.add('hidden'); $('top').classList.remove('hidden'); $('bar').classList.remove('hidden');
+    keepAwake();
+    startPeer();
+  };
+
+  $('flip').onclick = async function () {
+    facing = facing === 'environment' ? 'user' : 'environment';
+    try {
+      await openCamera();
+      var pc = call && call.peerConnection;
+      var sender = pc && pc.getSenders().find(function (s) { return s.track && s.track.kind === 'video'; });
+      if (sender) { await sender.replaceTrack(stream.getVideoTracks()[0]); tune(); } else dial();
+    } catch (e) { say('לא ניתן להחליף מצלמה', 'bad'); }
+  };
+})();
+</script>
+</body>
+</html>
